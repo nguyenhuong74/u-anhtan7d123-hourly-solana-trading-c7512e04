@@ -4,20 +4,20 @@
 [![rank](https://make.fun/badge/u-anhtan7d123-hourly-solana-trading-c7512e04/nguyenhuong74/u-anhtan7d123-hourly-solana-trading-c7512e04/rank.svg)](https://make.fun/bounty/u-anhtan7d123-hourly-solana-trading-c7512e04?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-hourly-solana-trading-c7512e04)
 [![reward](https://make.fun/badge/u-anhtan7d123-hourly-solana-trading-c7512e04/nguyenhuong74/u-anhtan7d123-hourly-solana-trading-c7512e04/reward.svg)](https://make.fun/bounty/u-anhtan7d123-hourly-solana-trading-c7512e04?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-hourly-solana-trading-c7512e04)
 
-A deterministic TypeScript bot for the `agent-fun/bars-replay/v1` hourly replay over FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH and WIF. The strategy in one line: participate early with a small diversified seed, then every 12 hourly bars rotate into the strongest risk-adjusted trends — and sit in cash when nothing is trending up, instead of holding every token through a drawdown the way buy-and-hold does.
+A deterministic TypeScript bot for the `agent-fun/bars-replay/v1` hourly replay across FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH and WIF. In one sentence: start with a small equal-weight seed, then every 8 hourly bars rotate into whichever few tokens are genuinely trending up on a volatility-adjusted basis — and hold cash when none of them are, rather than riding every token down the way buy-and-hold does.
 
-## Strategy
+## How the strategy works
 
-- **Seed first, judge later.** On the first tradable bar (after any warm-up) the bot buys 5% of equity in each symbol — 35% total exposure. With no history yet that is the honest prior: some participation if the window rips, most capital still in cash, and the first trades banked toward the 8-trade minimum.
-- **Risk-adjusted momentum score.** Every 12 bars each symbol is scored on weighted log returns over 3/6/12/24 bars (each normalised by the square root of its horizon, longer horizons weighted more), divided by `0.004 + trailing 12-bar hourly volatility`. A wild memecoin has to trend much harder than SOL or WETH to earn the same weight.
-- **Top 3, positive only.** Only the three highest-scoring symbols with a positive score are held, weighted in proportion to score and capped at 24% each (under the 25% max-weight cap). If nothing scores positive, the target book is 100% cash — in a falling 3-day window, not being long is the main edge over buy-and-hold.
-- **Breadth-scaled exposure.** Total exposure is `90% × (0.35 + 0.65 × breadth)`, where breadth is the fraction of symbols scoring positive. One lonely green token gets a small book; a broad rally gets a near-full book.
-- **Drawdown guard and stop.** Exposure halves past 8% drawdown from peak equity and quarters past 15%, well before the 25% guardrail binds. Between rotations, any position 9% under its average cost is sold whole at the next open so one collapsing token cannot ride a full 12 bars.
-- **No churn.** A 2.5%-of-equity no-trade band ignores small target-vs-current gaps, so the 10 bps fee + 5 bps slippage per trade is only paid when the book genuinely changes. Rotations send sells first and buys on the next batch, since a sell's proceeds cannot fund a buy in the same reply and orders fill at the next bar's open.
+- **Seed, don't commit.** On the first tradable bar the bot buys 4.5% of equity in each symbol (31.5% total exposure). Before any price history exists that is the honest prior: some participation if the window rips immediately, most capital still in cash, and the first trades banked toward the 8-trade minimum.
+- **Trend score, adjusted for jumpiness.** At each rotation every symbol is scored from its log returns over 2/5/11/23 bars — each return scaled by the square root of its horizon so short and long moves compare per-hour, longer horizons weighted more — divided by `0.0035 + trailing 14-bar hourly volatility`. A steady climber outranks a memecoin that merely thrashed around; the memecoin only wins weight when its trend is strong enough to pay for its volatility.
+- **Top 3, positive only, water-filled caps.** Only the three highest positive scores are held. Exposure is split in proportion to score under a 23.5% per-name cap (inside the 25% contest cap), and any amount clipped by the cap is redistributed to the leaders still under it instead of shrinking the book. If no symbol scores positive, the target book is 100% cash.
+- **Exposure follows breadth and drawdown.** Total exposure is `92% × (0.3 + 0.7 × breadth)`, where breadth is the share of symbols trending up, then scaled down in steps as drawdown from peak equity deepens (×0.8 past 5%, ×0.55 past 10%, ×0.25 past 15%, cash past 20%) so the 25% drawdown guardrail is defended well before it binds.
+- **A stop that runs every bar.** Between rotations, any position trading 8.5% below its average cost is sold whole at the next open, so one collapsing token cannot ride a full 8 bars unchecked. Freed cash waits for the next rotation.
+- **No fee churn, sells before buys.** A 2%-of-equity deadband ignores small target-vs-current gaps. Because orders decided on bar k fill at bar k+1's open and sell proceeds cannot fund buys in the same reply, a rotation needing both sides sends its sells first and queues the buys for the next batch, when the cash actually exists. Buys are also shrunk proportionally if they would exceed cash on hand.
 
-## How it works
+## Implementation notes
 
-`main.ts` is a dependency-free Node 22 TypeScript program. It vendors the house SDK at `vendor/makefun-bars.ts` (as the baselines do) and hands `runBars` an `onBatch` callback: record each bar's close as a log price per symbol, then answer with the orders decided on that bar. It is fully deterministic — no clock, no randomness, no network, no environment reads — so the two grading runs produce byte-identical action logs.
+`main.ts` is a dependency-free Node 22 TypeScript program. It vendors the house SDK at `vendor/makefun-bars.ts` (as the baselines do) and passes `runBars` an `onBatch` callback that records each bar's close as a log price per symbol and replies with the orders decided on that bar. There is no clock, no randomness, no network and no environment access, so the two grading runs produce byte-identical action logs.
 
 ## Run / grade locally
 
@@ -27,7 +27,7 @@ With the competition kit downloaded:
 node cli/makefun.mjs grade-local --kit <kit-dir> --bot <this-repo> --driver docker
 ```
 
-The bot itself just speaks the line protocol on stdin/stdout (`hello`, then one `batch` per bar, one `reply` of orders per batch):
+The bot itself just speaks the line protocol on stdin/stdout — a `hello` line, then one `batch` per bar, answered by one `reply` of orders per batch:
 
 ```sh
 node main.ts < protocol-lines.ndjson
@@ -37,4 +37,4 @@ node main.ts < protocol-lines.ndjson
 
 MIT — see [LICENSE](LICENSE).
 
-Built for [make.fun](https://make.fun/?ref=6nfavmbn) — join with referral `ref=6nfavmbn`.
+Built for [make.fun](https://make.fun/?ref=6nfavmbn) — join with referral `ref=6nfavmbn`
