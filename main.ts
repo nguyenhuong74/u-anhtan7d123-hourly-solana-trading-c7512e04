@@ -1,237 +1,379 @@
-// Hourly Solana Trading Bot Challenge (Dec 22) — original deterministic strategy.
+// Hourly Solana Trading Bot Challenge (Dec 22)
 //
-// Idea, in one line: participate early with a small diversified seed, then every
-// 12 hourly bars rotate into the strongest risk-adjusted trends and sit in cash
-// when nothing is trending up, instead of holding every token through a drawdown.
+// A small deterministic rotation bot for agent-fun/bars-replay/v1.
 //
-// How each decision is made (hello -> batch -> orders, agent-fun/bars-replay/v1):
-//   * History: every bar's close is stored as a log price per symbol, so returns
-//     are simple differences and the per-symbol price scales cancel out.
-//   * Seed: on the first tradable batch (after any warm-up bars) buy 5% of equity
-//     in each symbol (35% total exposure). With no history yet this is the honest
-//     prior: some participation if the window rips, most capital still in cash,
-//     and it banks the first trades toward the 8-trade minimum.
-//   * Score (every 12 bars): weighted multi-horizon momentum — log returns over
-//     3/6/12/24 bars, each normalised by sqrt(horizon) so horizons are comparable,
-//     longer horizons weighted more — divided by (0.004 + trailing 12-bar hourly
-//     volatility). A wild memecoin therefore has to trend much harder than SOL or
-//     WETH to earn the same weight: volatility-scaled conviction.
-//   * Selection: only the top 3 symbols with a positive score are held. If none
-//     is positive the target is 100% cash — the main edge over buy-and-hold in a
-//     falling 3-day window is simply not being long.
-//   * Exposure: total target exposure scales with market breadth (the fraction
-//     of symbols scoring positive): 90% x (0.35 + 0.65 x breadth). One lonely
-//     green token gets a small book; a broad rally gets a near-full book.
-//     Weights inside the book are proportional to score, capped at 24% each
-//     (under the 25% max-weight cap).
-//   * Risk: exposure halves past 8% drawdown from peak equity and quarters past
-//     15% (the guardrail is 25%), and any position 9% under its average cost is
-//     sold whole at the next open, even between rotations.
-//   * Execution: orders fill at the next bar's open and a sell's proceeds cannot
-//     fund a buy in the same reply, so a rotation sends sells first and the buys
-//     on the following batch. A 2.5%-of-equity no-trade band stops fee churn
-//     (10 bps fee + 5 bps slippage per trade) from nibbling the book hourly.
+// The window is only three days of hourly bars, so the bot cannot wait for
+// a perfect signal before it owns anything, and it cannot afford to own
+// everything through a sell-off either (that is exactly what the
+// buy-and-hold baseline does, and beating it is the whole game). The
+// compromise used here:
 //
-// Deterministic: no clock, no randomness, no network, no environment reads —
+//   1. Open with a modest equal-weight seed across the universe. That
+//      banks participation and the first trades while most of the capital
+//      is still cash, ready to be aimed once there is some price history.
+//   2. Every few hours, rank every symbol by trend strength: log returns
+//      over several lookbacks, each scaled to a per-hour footing and then
+//      divided by that symbol's recent hourly volatility. A calm asset
+//      drifting steadily up therefore outranks a memecoin that merely
+//      jumped around, unless the memecoin really is trending harder.
+//   3. Hold only the best few symbols whose score is positive, sized in
+//      proportion to score under a per-name cap. When nothing scores
+//      positive the target book is empty: cash is a position too, and in
+//      a falling three-day window it is usually the winning one.
+//   4. Let total exposure follow market breadth (how much of the universe
+//      is trending up at all) and shrink it in steps as the drawdown from
+//      peak equity grows, so the 25% drawdown guardrail is defended long
+//      before it is threatened. A per-position stop runs on every bar,
+//      not just rotation bars, so one collapsing name is cut promptly.
+//
+// Mechanics that shape the order code: an order decided on bar k fills at
+// bar k+1's open, and the proceeds of a sell cannot fund a buy sent in the
+// same reply. A rotation that needs both sides therefore sends its sells
+// first and queues the target book; the buys go out on the next batch,
+// when the cash is actually there. A no-trade band stops the bot paying
+// fees to chase rounding-sized gaps between target and current weights.
+//
+// There is no clock, no randomness and no network access anywhere below:
 // the same bars always produce the same orders, byte for byte.
 
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SEED_WEIGHT_BPS = 500; // 5% of equity per symbol on the first tradable bar
-const REBALANCE_EVERY = 12; // bars between rotations: hourly checks whipsaw, 12h trends persist
-const TOP_N = 3;
-const MAX_WEIGHT = 0.24; // stay under the 2500 bps cap with headroom for price drift
-const MAX_EXPOSURE = 0.9;
-const NO_TRADE_BAND = 0.025; // ignore target-vs-current gaps under 2.5% of equity
-const MAX_SLIPPAGE_BPS = 2_000; // fills are modelled at 5 bps + impact; this only bounds a gap
-const STOP_LOSS = 0.09; // exit a position down 9% from its average cost, even mid-cycle
-const HORIZONS: readonly (readonly [number, number])[] = [
-  [3, 1],
-  [6, 1.5],
-  [12, 2],
-  [24, 2],
+// --------------------------------------------------------------- tunables
+/** Fraction of equity seeded into each symbol on the first tradable bar. */
+const SEED_BPS_EACH = 450n; // 4.5% x 7 symbols = 31.5% initial exposure
+/** Hourly bars between full re-ranking / rotation decisions. */
+const ROTATE_EVERY = 8;
+/** How many names the book may hold after a rotation. */
+const MAX_HOLDINGS = 3;
+/** Per-name weight cap, kept just inside the 25% contest cap. */
+const NAME_CAP = 0.235;
+/** Ceiling on total exposure even when the whole universe trends up. */
+const EXPOSURE_CEILING = 0.92;
+/** Target-vs-current gaps smaller than this share of equity are ignored. */
+const DEADBAND = 0.02;
+/** Slippage tolerance sent with every order, in basis points. */
+const SLIPPAGE_BPS = 1_500;
+/** Exit a position that sits this far below its average cost. */
+const STOP_LOSS = 0.085;
+
+/**
+ * Trend lookbacks in bars with their weights. Short horizons react to a
+ * fresh move inside a 72-bar window; the day-long one keeps the bot from
+ * chasing a single noisy hour. Weights favour the slower readings.
+ */
+const LOOKBACKS: ReadonlyArray<{ bars: number; weight: number }> = [
+  { bars: 2, weight: 1 },
+  { bars: 5, weight: 1.5 },
+  { bars: 11, weight: 2 },
+  { bars: 23, weight: 2.5 },
 ];
 
-/** Log close prices per symbol, one entry per batch (null before its first bar). */
-const logHistory = new Map<string, (number | null)[]>();
-/** Seq of the first batch we may trade on; -1 until seen. */
-let firstTradableSeq = -1;
-/** Target weights to buy on the next batch, after this batch's sells fill. */
-let pendingBuys: Map<string, number> | null = null;
-/** Seed attempts sent, so a rejected seed can be retried a couple of times. */
-let seedAttempts = 0;
-/** Highest equity seen on a tradable batch: the drawdown guard's reference. */
-let peakEquity = 0;
+// ------------------------------------------------------------------ state
+type LogPrice = number | null;
 
-/**
- * Drawdown guard: the guardrail is 25% max drawdown, so exposure is cut long
- * before it binds — halved past 8% drawdown, quartered past 15%. A bot that is
- * already losing does not get to keep betting full size on the same trends.
- */
-function drawdownScale(state: BarsState): number {
-  const equity = Number(state.equity);
-  if (equity > peakEquity) peakEquity = equity;
-  if (peakEquity <= 0) return 1;
-  const drawdown = 1 - equity / peakEquity;
-  if (drawdown > 0.15) return 0.25;
-  if (drawdown > 0.08) return 0.5;
-  return 1;
-}
+class RotationBot {
+  /** Log-close history per symbol; null marks a bar that never arrived. */
+  private readonly series = new Map<string, LogPrice[]>();
+  /** Seq of the first non-warm-up batch, the bot's own bar zero. */
+  private originSeq: number | null = null;
+  /** How many times the opening seed has been attempted. */
+  private seedTries = 0;
+  /**
+   * Target weights waiting on sell proceeds. Set when a rotation sends
+   * sells; consumed on the very next batch to place the matching buys.
+   */
+  private queuedTargets: Map<string, number> | null = null;
+  /** Highest equity seen so far, for the drawdown calculation. */
+  private peakEquity = 0;
 
-/** Risk-adjusted momentum score for one symbol at the latest bar; null without history. */
-function score(symbol: string): number | null {
-  const closes = logHistory.get(symbol);
-  if (!closes || closes.length === 0) return null;
-  const now = closes[closes.length - 1];
-  if (now === null || now === undefined) return null;
-  let weighted = 0;
-  let weightSum = 0;
-  for (const [horizon, weight] of HORIZONS) {
-    const then = closes[closes.length - 1 - horizon];
-    if (then === null || then === undefined) continue;
-    weighted += (weight * (now - then)) / Math.sqrt(horizon);
-    weightSum += weight;
+  // -------------------------------------------------------------- history
+  private noteBar(state: BarsState): void {
+    for (const info of state.hello.symbols) {
+      const rows = this.series.get(info.symbol) ?? [];
+      const close = state.close(info.symbol);
+      // Convert the scaled integer close to a plain log price. Working in
+      // logs makes every return below a simple subtraction, and removing
+      // price_scale first keeps symbols with different scales comparable.
+      rows.push(
+        close === null ? null : Math.log(Number(close)) - info.price_scale * Math.LN10,
+      );
+      this.series.set(info.symbol, rows);
+    }
   }
-  if (weightSum === 0) return null;
-  // Trailing hourly volatility over up to 12 one-bar log returns.
-  let squares = 0;
-  let count = 0;
-  for (let i = Math.max(1, closes.length - 12); i < closes.length; i++) {
-    const a = closes[i];
-    const b = closes[i - 1];
-    if (a === null || a === undefined || b === null || b === undefined) continue;
-    squares += (a - b) * (a - b);
-    count++;
+
+  /** Root-mean-square of the most recent one-bar log returns. */
+  private recentVolatility(rows: LogPrice[]): number {
+    const window = 14;
+    let sumSquares = 0;
+    let counted = 0;
+    for (let i = Math.max(1, rows.length - window); i < rows.length; i++) {
+      const before = rows[i - 1];
+      const after = rows[i];
+      if (before == null || after == null) continue;
+      sumSquares += (after - before) * (after - before);
+      counted++;
+    }
+    // No usable returns yet: assume a middling hourly volatility rather
+    // than zero, which would explode the score of a brand-new series.
+    return counted === 0 ? 0.012 : Math.sqrt(sumSquares / counted);
   }
-  const vol = count > 0 ? Math.sqrt(squares / count) : 0.01;
-  return weighted / weightSum / (0.004 + vol);
-}
 
-/** Current value of a held position at the latest close, in quote units. */
-function positionValue(state: BarsState, symbol: string): bigint {
-  const pos = state.positions.get(symbol);
-  return pos ? state.value(symbol, pos.qty) : 0n;
-}
+  /**
+   * Volatility-normalised trend score for one symbol, or null when there
+   * is not enough history to judge it at all.
+   */
+  private trendScore(symbol: string): number | null {
+    const rows = this.series.get(symbol);
+    if (!rows || rows.length === 0) return null;
+    const latest = rows[rows.length - 1];
+    if (latest == null) return null;
 
-/**
- * Orders moving the book toward `target` weights (fractions of equity).
- * Sells go out now; buys that need the proceeds wait one batch via pendingBuys.
- */
-function moveToward(state: BarsState, target: Map<string, number>): OrderInput[] {
-  const equity = Number(state.equity);
-  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  const sells: OrderInput[] = [];
-  const buys: OrderInput[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    const want = (target.get(symbol) ?? 0) * equity;
-    const have = Number(positionValue(state, symbol));
-    const gap = want - have;
-    if (Math.abs(gap) < NO_TRADE_BAND * equity) continue;
-    if (gap < 0) {
-      const pos = state.positions.get(symbol);
-      if (!pos || have <= 0) continue;
-      // Sell the fraction of the position that closes the gap (all of it at target 0).
-      const fraction = Math.min(1, -gap / have);
-      const qty = fraction >= 0.999 ? pos.qty : (pos.qty * BigInt(Math.floor(fraction * 1_000_000))) / 1_000_000n;
-      if (qty > 0n) sells.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    } else {
-      const notional = BigInt(Math.floor(gap));
-      if (notional >= minNotional) {
-        buys.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    let weightedReturn = 0;
+    let weightSum = 0;
+    for (const { bars, weight } of LOOKBACKS) {
+      const earlier = rows[rows.length - 1 - bars];
+      if (earlier == null) continue;
+      // Dividing by sqrt(bars) puts a 2-bar move and a 23-bar move on the
+      // same per-hour footing, the way volatility itself scales.
+      weightedReturn += (weight * (latest - earlier)) / Math.sqrt(bars);
+      weightSum += weight;
+    }
+    if (weightSum === 0) return null;
+
+    // The 0.0035 floor matters: without it, a nearly frozen symbol could
+    // post an enormous score for a trivial absolute move and steal weight
+    // from a genuine trend.
+    return weightedReturn / weightSum / (0.0035 + this.recentVolatility(rows));
+  }
+
+  // ----------------------------------------------------------------- risk
+  /** Current drawdown from peak equity, as a fraction (0 = at the peak). */
+  private drawdown(state: BarsState): number {
+    const equity = Number(state.equity);
+    if (equity > this.peakEquity) this.peakEquity = equity;
+    return this.peakEquity > 0 ? 1 - equity / this.peakEquity : 0;
+  }
+
+  /**
+   * Exposure multiplier that steps down as drawdown deepens. The steps
+   * start far inside the 25% guardrail: by the time the book is 15% off
+   * its peak it is already trading at quarter size, and past 20% the
+   * target book is cash until equity recovers.
+   */
+  private riskMultiplier(state: BarsState): number {
+    const dd = this.drawdown(state);
+    if (dd > 0.2) return 0;
+    if (dd > 0.15) return 0.25;
+    if (dd > 0.1) return 0.55;
+    if (dd > 0.05) return 0.8;
+    return 1;
+  }
+
+  // -------------------------------------------------------------- targets
+  /**
+   * Desired weight per symbol (fraction of equity). An empty map means
+   * "hold cash", which is the answer whenever no symbol is trending up.
+   */
+  private desiredWeights(state: BarsState): Map<string, number> {
+    const ranked = state.hello.symbols
+      .map((info) => ({ symbol: info.symbol, score: this.trendScore(info.symbol) }))
+      .filter((row): row is { symbol: string; score: number } => row.score !== null)
+      // Array.prototype.sort is stable, so equal scores keep universe
+      // order and replays stay identical.
+      .sort((a, b) => b.score - a.score);
+
+    const weights = new Map<string, number>();
+    const leaders = ranked.filter((row) => row.score > 0).slice(0, MAX_HOLDINGS);
+    if (ranked.length === 0 || leaders.length === 0) return weights;
+
+    // Breadth: the share of the judged universe trending up. A lone green
+    // token earns a small book; a broad rally earns close to the ceiling.
+    const breadth = ranked.filter((row) => row.score > 0).length / ranked.length;
+    const exposure =
+      EXPOSURE_CEILING * (0.3 + 0.7 * breadth) * this.riskMultiplier(state);
+    if (exposure <= 0) return weights;
+
+    // Allocate the exposure in proportion to score, but water-fill around
+    // the per-name cap: when a dominant leader is clipped by NAME_CAP, the
+    // clipped remainder is redistributed to the leaders still under the
+    // cap (again in proportion to score) instead of silently shrinking
+    // the whole book below the exposure breadth and risk just approved.
+    // Each pass either spends the remainder or pins at least one more
+    // name at the cap, so with at most MAX_HOLDINGS names this ends in a
+    // couple of iterations and stays fully deterministic.
+    let unspent = exposure;
+    let open = leaders.slice();
+    while (open.length > 0 && unspent > 1e-12) {
+      const scoreTotal = open.reduce((sum, row) => sum + row.score, 0);
+      const pinned = open.filter(
+        (row) => (unspent * row.score) / scoreTotal >= NAME_CAP,
+      );
+      if (pinned.length === 0) {
+        for (const row of open) {
+          weights.set(row.symbol, (unspent * row.score) / scoreTotal);
+        }
+        break;
       }
-    }
-  }
-  if (sells.length > 0 && buys.length > 0) {
-    pendingBuys = target;
-    return sells;
-  }
-  // Buys only: never spend cash we do not have (scale down proportionally if short).
-  if (buys.length > 0) {
-    const total = buys.reduce((sum, o) => sum + (o.side === 'buy' ? Number(o.notional_quote_units) : 0), 0);
-    const cash = Number(state.cash);
-    if (total > cash && total > 0) {
-      const scale = (cash * 0.999) / total;
-      for (const o of buys) {
-        if (o.side === 'buy') o.notional_quote_units = BigInt(Math.floor(Number(o.notional_quote_units) * scale));
+      for (const row of pinned) {
+        weights.set(row.symbol, NAME_CAP);
+        unspent -= NAME_CAP;
       }
+      open = open.filter((row) => !pinned.includes(row));
     }
-    return buys.filter((o) => o.side !== 'buy' || BigInt(o.notional_quote_units as bigint) >= minNotional);
+    return weights;
   }
-  return sells;
-}
 
-/** Target weights from the current scores: top positive trends, breadth-scaled exposure. */
-function targetWeights(state: BarsState): Map<string, number> {
-  const scored: { symbol: string; score: number }[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    const s = score(symbol);
-    if (s !== null) scored.push({ symbol, score: s });
+  // --------------------------------------------------------------- orders
+  /** Current market value of the position in `symbol`, in quote units. */
+  private positionValue(state: BarsState, symbol: string): number {
+    const position = state.positions.get(symbol);
+    return position ? Number(state.value(symbol, position.qty)) : 0;
   }
-  const target = new Map<string, number>();
-  if (scored.length === 0) return target;
-  // Stable sort: score ties keep universe order, so replays stay identical.
-  scored.sort((a, b) => b.score - a.score);
-  const breadth = scored.filter((x) => x.score > 0).length / scored.length;
-  const chosen = scored.filter((x) => x.score > 0).slice(0, TOP_N);
-  if (chosen.length === 0) return target; // nothing trending up: hold cash
-  const exposure = MAX_EXPOSURE * (0.35 + 0.65 * breadth) * drawdownScale(state);
-  const scoreSum = chosen.reduce((sum, x) => sum + x.score, 0);
-  for (const x of chosen) {
-    target.set(x.symbol, Math.min(MAX_WEIGHT, (exposure * x.score) / scoreSum));
-  }
-  return target;
-}
 
-await runBars({
-  onBatch(state, batch) {
-    for (const { symbol, price_scale } of state.hello.symbols) {
-      const closes = logHistory.get(symbol) ?? [];
-      const close = state.close(symbol);
-      closes.push(close === null ? null : Math.log(Number(close)) - price_scale * Math.LN10);
-      logHistory.set(symbol, closes);
-    }
-    if (state.warmingUp) return [];
-    if (firstTradableSeq < 0) firstTradableSeq = batch.seq;
+  /**
+   * Orders that move the book toward `want`. When the move needs both
+   * sells and buys, only the sells are returned now and the targets are
+   * queued: sell proceeds are not cash until the next batch, so buys sent
+   * alongside would be sized against money the account does not yet have.
+   */
+  private ordersToward(state: BarsState, want: Map<string, number>): OrderInput[] {
+    const equity = Number(state.equity);
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const sells: OrderInput[] = [];
+    const buys: OrderInput[] = [];
 
-    // Buys deferred from last batch's rotation: the sell proceeds are cash now.
-    if (pendingBuys !== null) {
-      const target = pendingBuys;
-      pendingBuys = null;
-      return moveToward(state, target);
-    }
+    for (const info of state.hello.symbols) {
+      const symbol = info.symbol;
+      const held = this.positionValue(state, symbol);
+      const gap = (want.get(symbol) ?? 0) * equity - held;
+      if (Math.abs(gap) < DEADBAND * equity) continue;
 
-    const barsIn = batch.seq - firstTradableSeq;
-    if (barsIn === 0 || (state.positions.size === 0 && seedAttempts < 3 && barsIn <= 2)) {
-      // Seed: small equal slice of every symbol, most capital stays in cash.
-      seedAttempts++;
-      const each = (BigInt(SEED_WEIGHT_BPS) * state.equity) / BPS;
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-      if (each < minNotional) return [];
-      return state.hello.symbols
-        .filter(({ symbol }) => state.close(symbol) !== null)
-        .map(({ symbol }) => ({
-          side: 'buy' as const,
-          symbol,
-          notional_quote_units: each,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        }));
-    }
-
-    if (barsIn % REBALANCE_EVERY !== 0) {
-      // Between rotations only the severe stop acts: a position 9% under its
-      // average cost (fees included in cost) is sold whole at the next open,
-      // so one collapsing token cannot ride a full 12 bars to the rebalance.
-      // The freed cash waits for the next scheduled rotation — no chasing.
-      drawdownScale(state); // keep the peak current even on quiet bars
-      const stops: OrderInput[] = [];
-      for (const [symbol, pos] of state.positions) {
-        const value = positionValue(state, symbol);
-        if (pos.cost > 0n && Number(value) < Number(pos.cost) * (1 - STOP_LOSS)) {
-          stops.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      if (gap < 0) {
+        const position = state.positions.get(symbol);
+        if (!position || held <= 0) continue;
+        // Sell the needed fraction of the position; a (near-)full exit
+        // sends the exact quantity so no dust position is left behind.
+        const fraction = Math.min(1, -gap / held);
+        const qty =
+          fraction >= 0.999
+            ? position.qty
+            : (position.qty * BigInt(Math.floor(fraction * 1_000_000))) / 1_000_000n;
+        if (qty > 0n) {
+          sells.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_BPS });
+        }
+      } else {
+        const notional = BigInt(Math.floor(gap));
+        if (notional >= minNotional) {
+          buys.push({
+            side: 'buy',
+            symbol,
+            notional_quote_units: notional,
+            max_slippage_bps: SLIPPAGE_BPS,
+          });
         }
       }
-      return stops;
     }
-    return moveToward(state, targetWeights(state));
-  },
-});
+
+    if (sells.length > 0 && buys.length > 0) {
+      this.queuedTargets = want;
+      return sells;
+    }
+    if (buys.length === 0) return sells;
+
+    // Buys must fit inside the cash actually on hand (fees come out of
+    // the notional, but a small safety margin costs nothing). If they do
+    // not fit, shrink every buy by the same factor instead of dropping
+    // whichever happened to be processed last.
+    const buyTotal = buys.reduce(
+      (sum, order) => sum + (order.side === 'buy' ? Number(order.notional_quote_units) : 0),
+      0,
+    );
+    const cash = Number(state.cash);
+    if (buyTotal > cash && buyTotal > 0) {
+      const shrink = (cash * 0.999) / buyTotal;
+      for (const order of buys) {
+        if (order.side === 'buy') {
+          order.notional_quote_units = BigInt(
+            Math.floor(Number(order.notional_quote_units) * shrink),
+          );
+        }
+      }
+    }
+    return buys.filter(
+      (order) => order.side !== 'buy' || order.notional_quote_units >= minNotional,
+    );
+  }
+
+  /** Equal-weight opening seed across every symbol that has a bar. */
+  private seedOrders(state: BarsState): OrderInput[] {
+    const each = (SEED_BPS_EACH * state.equity) / BPS;
+    if (each < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+    return state.hello.symbols
+      .filter((info) => state.close(info.symbol) !== null)
+      .map((info) => ({
+        side: 'buy' as const,
+        symbol: info.symbol,
+        notional_quote_units: each,
+        max_slippage_bps: SLIPPAGE_BPS,
+      }));
+  }
+
+  /**
+   * Whole-position exits for anything trading far enough below its
+   * average cost. Runs on every bar between rotations; the freed cash
+   * simply waits for the next rotation instead of being re-aimed in a
+   * hurry.
+   */
+  private stopOrders(state: BarsState): OrderInput[] {
+    const exits: OrderInput[] = [];
+    for (const [symbol, position] of state.positions) {
+      if (position.cost <= 0n) continue;
+      const valueNow = this.positionValue(state, symbol);
+      if (valueNow < Number(position.cost) * (1 - STOP_LOSS)) {
+        exits.push({
+          side: 'sell',
+          symbol,
+          qty: position.qty,
+          max_slippage_bps: SLIPPAGE_BPS,
+        });
+      }
+    }
+    return exits;
+  }
+
+  // ----------------------------------------------------------------- loop
+  onBatch(state: BarsState, seq: number): OrderInput[] {
+    this.noteBar(state);
+    if (state.warmingUp) return [];
+    if (this.originSeq === null) this.originSeq = seq;
+    const elapsed = seq - this.originSeq;
+
+    // A queued rotation completes first: its sells settled at this bar's
+    // open, so the cash for these buys now exists.
+    if (this.queuedTargets !== null) {
+      const want = this.queuedTargets;
+      this.queuedTargets = null;
+      return this.ordersToward(state, want);
+    }
+
+    // Seed on the first tradable bar. If nothing filled (for example the
+    // first bars were missing), retry on the next couple of bars, but do
+    // not keep seeding once real trading is under way.
+    if (elapsed === 0 || (state.positions.size === 0 && this.seedTries < 3 && elapsed <= 2)) {
+      this.seedTries++;
+      return this.seedOrders(state);
+    }
+
+    // Between rotations the only thing allowed to act is the stop-loss.
+    // Still refresh the peak-equity tracker so drawdown is never stale
+    // when the next rotation sizes the book.
+    if (elapsed % ROTATE_EVERY !== 0) {
+      this.drawdown(state);
+      return this.stopOrders(state);
+    }
+    return this.ordersToward(state, this.desiredWeights(state));
+  }
+}
+
+const bot = new RotationBot();
+await runBars({ onBatch: (state, batch) => bot.onBatch(state, batch.seq) });
